@@ -8,6 +8,8 @@
 [![Google Gemini](https://img.shields.io/badge/AI-Google_Gemini-4285F4?logo=google)](https://ai.google.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Styling-Tailwind_CSS-06B6D4?logo=tailwindcss)](https://tailwindcss.com/)
 
+Deployed Link - https://fetchly-kohl-five.vercel.app/
+
 ---
 
 ## Overview
