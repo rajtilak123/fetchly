@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-ivory: #F5F1E8;
+  --color-paper: #FFFEFA;
+  --color-ink: #20201D;
+  --color-signal: #F06436;
+  --color-sage: #A8B5A0;
+  --color-sand: #D9D0C1;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-dm-sans), ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #F5F1E8;
+    color: #20201D;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #CD441A;
+    outline-offset: 2px;
+  }
+}
