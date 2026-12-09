@@ -70,17 +70,18 @@ describe('/api/me and /auth/callback integration', () => {
       }
       if (table === 'items') {
         itemsCall += 1;
-        if (itemsCall === 1) {
-          return {
-            select: () => ({
-              eq: async () => ({
-                data: [{ id: 'item-1' }],
-                error: null,
-              }),
+        return {
+          select: () => ({
+            eq: async () => ({
+              data: [
+                { id: 'item-1', type: 'lost', status: 'open' },
+                { id: 'item-2', type: 'lost', status: 'open' },
+                { id: 'item-3', type: 'found', status: 'open' },
+              ],
+              error: null,
             }),
-          };
-        }
-        return { select: () => makeCountBuilder(itemsCall === 2 ? 2 : 1) };
+          }),
+        };
       }
       if (table === 'matches') {
         return { select: () => makeCountBuilder(3) };
@@ -103,6 +104,7 @@ describe('/api/me and /auth/callback integration', () => {
     };
     expect(body.profile.id).toBe(userId);
     expect(body.profile.full_name).toBe('Maya Sharma');
+    expect(itemsCall).toBe(1);
     expect(body.counts).toEqual({
       open_lost: 2,
       open_found: 1,

@@ -113,6 +113,42 @@ describe('No-Auth Hackathon Demo Mode isolation & security', () => {
     const cookie = okRes.cookies.get(DEMO_PERSONA_COOKIE);
     expect(cookie?.value).toBe('finder');
     expect(cookie?.httpOnly).toBe(true);
+    expect(cookie?.secure).toBe(false);
+    expect(cookie?.sameSite).toBe('lax');
+    expect(cookie?.path).toBe('/');
+
+    // Production HTTPS requests (via x-forwarded-proto or https URL) must receive Secure cookie
+    const proxiedHttpsReq = new NextRequest('http://localhost:3000/api/demo/persona', {
+      method: 'POST',
+      headers: { 'x-forwarded-proto': 'https' },
+      body: JSON.stringify({ persona: 'finder' }),
+    });
+    const proxiedHttpsRes = await switchDemoPersona(proxiedHttpsReq);
+    expect(proxiedHttpsRes.status).toBe(200);
+    expect(proxiedHttpsRes.cookies.get(DEMO_PERSONA_COOKIE)?.secure).toBe(true);
+
+    const directHttpsReq = new NextRequest('https://fetchly.vercel.app/api/demo/persona', {
+      method: 'POST',
+      body: JSON.stringify({ persona: 'owner' }),
+    });
+    const directHttpsRes = await switchDemoPersona(directHttpsReq);
+    expect(directHttpsRes.status).toBe(200);
+    expect(directHttpsRes.cookies.get(DEMO_PERSONA_COOKIE)?.secure).toBe(true);
+    expect(directHttpsRes.cookies.get(DEMO_PERSONA_COOKIE)?.httpOnly).toBe(true);
+
+    // Plain HTTP request even under NODE_ENV=production does not set Secure flag
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      const localProdHttpReq = new NextRequest('http://localhost:3000/api/demo/persona', {
+        method: 'POST',
+        body: JSON.stringify({ persona: 'finder' }),
+      });
+      const localProdHttpRes = await switchDemoPersona(localProdHttpReq);
+      expect(localProdHttpRes.status).toBe(200);
+      expect(localProdHttpRes.cookies.get(DEMO_PERSONA_COOKIE)?.secure).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     // GET returns active server-assigned persona
     mockCookieGet.mockReturnValue({ value: 'finder' });

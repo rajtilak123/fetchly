@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { apiError } from '@/lib/api-error';
 import { requireApiAuth } from '@/lib/auth/session';
+import { parseJsonBody, validateUuidParam } from '@/lib/http/request';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { UpdateItemSchema, UuidSchema } from '@/lib/validators/items';
+import { UpdateItemSchema } from '@/lib/validators/items';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,9 +16,8 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid item ID.');
-  }
+  const uuidError = validateUuidParam(id, 'item');
+  if (uuidError) return uuidError;
 
   const { data: item, error } = await supabase
     .from('items')
@@ -83,23 +83,15 @@ export async function PATCH(
   if (errorResponse) return errorResponse;
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid item ID.');
-  }
+  const uuidError = validateUuidParam(id, 'item');
+  if (uuidError) return uuidError;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid JSON request body.');
-  }
-
-  const parsed = UpdateItemSchema.safeParse(body);
-  if (!parsed.success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid item update payload.', {
-      fieldErrors: parsed.error.flatten().fieldErrors,
-    });
-  }
+  const { data: payload, errorResponse: bodyError } = await parseJsonBody(
+    request,
+    UpdateItemSchema,
+    'Invalid item update payload.',
+  );
+  if (bodyError) return bodyError;
 
   const { data: existing } = await supabase
     .from('items')
@@ -115,7 +107,7 @@ export async function PATCH(
     return apiError(403, 'FORBIDDEN', 'Only the item owner can edit this report.');
   }
 
-  if (['in_recovery', 'recovered'].includes(existing.status) && parsed.data.status) {
+  if (['in_recovery', 'recovered'].includes(existing.status) && payload.status) {
     return apiError(
       409,
       'CONFLICT',
@@ -125,7 +117,7 @@ export async function PATCH(
 
   const { data: updated, error } = await supabase
     .from('items')
-    .update(parsed.data)
+    .update(payload)
     .eq('id', id)
     .eq('user_id', user.id)
     .select(
@@ -157,9 +149,8 @@ export async function DELETE(
   if (errorResponse) return errorResponse;
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid item ID.');
-  }
+  const uuidError = validateUuidParam(id, 'item');
+  if (uuidError) return uuidError;
 
   const { data: existing } = await supabase
     .from('items')

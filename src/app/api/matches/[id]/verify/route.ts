@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { apiError } from '@/lib/api-error';
 import { requireApiAuth } from '@/lib/auth/session';
 import { startVerification, VerificationFlowError } from '@/lib/agents/verification';
+import { validateUuidParam } from '@/lib/http/request';
 import { checkRateLimit } from '@/lib/rate-limit';
-import { UuidSchema } from '@/lib/validators/items';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -30,9 +30,8 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid match ID.');
-  }
+  const uuidError = validateUuidParam(id, 'match');
+  if (uuidError) return uuidError;
 
   try {
     const result = await startVerification(id, user.id);

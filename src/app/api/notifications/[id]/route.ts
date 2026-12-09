@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { apiError } from '@/lib/api-error';
 import { requireApiAuth } from '@/lib/auth/session';
-import { UuidSchema } from '@/lib/validators/items';
+import { parseJsonBody, validateUuidParam } from '@/lib/http/request';
 import { MarkNotificationReadSchema } from '@/lib/validators/recovery';
 
 export const runtime = 'nodejs';
@@ -15,21 +15,15 @@ export async function PATCH(
   if (errorResponse) return errorResponse;
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid notification ID.');
-  }
+  const uuidError = validateUuidParam(id, 'notification');
+  if (uuidError) return uuidError;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid JSON request body.');
-  }
-
-  const parsed = MarkNotificationReadSchema.safeParse(body);
-  if (!parsed.success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Payload must be { "is_read": true }.');
-  }
+  const { errorResponse: bodyError } = await parseJsonBody(
+    request,
+    MarkNotificationReadSchema,
+    'Payload must be { "is_read": true }.',
+  );
+  if (bodyError) return bodyError;
 
   const { data, error } = await supabase
     .from('notifications')

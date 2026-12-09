@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { apiError } from '@/lib/api-error';
 import { requireApiAuth } from '@/lib/auth/session';
+import { parseJsonBody } from '@/lib/http/request';
 import { ProfileUpdateSchema } from '@/lib/validators/profile';
 
 export const runtime = 'nodejs';
@@ -10,19 +11,10 @@ export async function GET() {
   const { supabase, user, isDemo, persona, errorResponse } = await requireApiAuth();
   if (errorResponse) return errorResponse;
 
-  const { data: userItems } = await supabase
-    .from('items')
-    .select('id')
-    .eq('user_id', user.id);
-
-  const userItemIds = (userItems ?? []).map((item) => item.id);
-  const inList = userItemIds.join(',');
-
+  // Fetch profile, user items, active recoveries, and unread notifications in one parallel wave
   const [
     profileResult,
-    openLostResult,
-    openFoundResult,
-    pendingMatchesResult,
+    userItemsResult,
     activeRecoveriesResult,
     unreadNotificationsResult,
   ] = await Promise.all([
@@ -33,23 +25,8 @@ export async function GET() {
       .maybeSingle(),
     supabase
       .from('items')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', user.id)
-      .eq('type', 'lost')
-      .eq('status', 'open'),
-    supabase
-      .from('items')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', user.id)
-      .eq('type', 'found')
-      .eq('status', 'open'),
-    userItemIds.length === 0
-      ? Promise.resolve({ count: 0, error: null })
-      : supabase
-          .from('matches')
-          .select('id', { count: 'exact', head: true })
-          .in('status', ['suggested', 'verification_pending'])
-          .or(`lost_item_id.in.(${inList}),found_item_id.in.(${inList})`),
+      .select('id, type, status')
+      .eq('user_id', user.id),
     supabase
       .from('recoveries')
       .select('id', { count: 'exact', head: true })
@@ -75,6 +52,34 @@ export async function GET() {
     return apiError(404, 'NOT_FOUND', 'User profile not found.');
   }
 
+  const userItems = (userItemsResult.data ?? []) as Array<{
+    id: string;
+    type: string;
+    status: string;
+  }>;
+
+  let openLost = 0;
+  let openFound = 0;
+  const userItemIds: string[] = [];
+  for (const item of userItems) {
+    userItemIds.push(item.id);
+    if (item.status === 'open') {
+      if (item.type === 'lost') openLost += 1;
+      else if (item.type === 'found') openFound += 1;
+    }
+  }
+
+  let pendingMatchesCount = 0;
+  if (userItemIds.length > 0) {
+    const inList = userItemIds.join(',');
+    const pendingMatchesResult = await supabase
+      .from('matches')
+      .select('id', { count: 'exact', head: true })
+      .in('status', ['suggested', 'verification_pending'])
+      .or(`lost_item_id.in.(${inList}),found_item_id.in.(${inList})`);
+    pendingMatchesCount = pendingMatchesResult.count ?? 0;
+  }
+
   return NextResponse.json(
     {
       profile: profileResult.data,
@@ -87,9 +92,9 @@ export async function GET() {
           }
         : null,
       counts: {
-        open_lost: openLostResult.count ?? 0,
-        open_found: openFoundResult.count ?? 0,
-        pending_matches: pendingMatchesResult.count ?? 0,
+        open_lost: openLost,
+        open_found: openFound,
+        pending_matches: pendingMatchesCount,
         active_recoveries: activeRecoveriesResult.count ?? 0,
         unread_notifications: unreadNotificationsResult.count ?? 0,
       },
@@ -102,23 +107,16 @@ export async function PATCH(request: NextRequest) {
   const { supabase, user, errorResponse } = await requireApiAuth();
   if (errorResponse) return errorResponse;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid JSON request body.');
-  }
-
-  const parsed = ProfileUpdateSchema.safeParse(body);
-  if (!parsed.success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid profile update payload.', {
-      fieldErrors: parsed.error.flatten().fieldErrors,
-    });
-  }
+  const { data: payload, errorResponse: bodyError } = await parseJsonBody(
+    request,
+    ProfileUpdateSchema,
+    'Invalid profile update payload.',
+  );
+  if (bodyError) return bodyError;
 
   const updates: { full_name?: string; phone?: string | null } = {};
-  if (parsed.data.full_name !== undefined) updates.full_name = parsed.data.full_name;
-  if (parsed.data.phone !== undefined) updates.phone = parsed.data.phone;
+  if (payload.full_name !== undefined) updates.full_name = payload.full_name;
+  if (payload.phone !== undefined) updates.phone = payload.phone;
 
   const { data, error } = await supabase
     .from('profiles')

@@ -7,8 +7,8 @@ import {
   RecoveryFlowError,
   updateRecoveryState,
 } from '@/lib/agents/recovery';
+import { parseJsonBody, validateUuidParam } from '@/lib/http/request';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { UuidSchema } from '@/lib/validators/items';
 import { RecoveryPatchSchema } from '@/lib/validators/recovery';
 
 export const runtime = 'nodejs';
@@ -22,9 +22,8 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid recovery ID.');
-  }
+  const uuidError = validateUuidParam(id, 'recovery');
+  if (uuidError) return uuidError;
 
   const supabaseAdmin = createAdminClient();
   const { data: recovery, error } = await supabaseAdmin
@@ -117,26 +116,18 @@ export async function PATCH(
   if (errorResponse) return errorResponse;
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid recovery ID.');
-  }
+  const uuidError = validateUuidParam(id, 'recovery');
+  if (uuidError) return uuidError;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid JSON request body.');
-  }
-
-  const parsed = RecoveryPatchSchema.safeParse(body);
-  if (!parsed.success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid recovery action payload.', {
-      fieldErrors: parsed.error.flatten().fieldErrors,
-    });
-  }
+  const { data: payload, errorResponse: bodyError } = await parseJsonBody(
+    request,
+    RecoveryPatchSchema,
+    'Invalid recovery action payload.',
+  );
+  if (bodyError) return bodyError;
 
   try {
-    const updated = await updateRecoveryState(id, user.id, parsed.data);
+    const updated = await updateRecoveryState(id, user.id, payload);
     return NextResponse.json({ recovery: updated }, { status: 200 });
   } catch (err) {
     if (err instanceof RecoveryFlowError) {

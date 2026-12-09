@@ -17,6 +17,23 @@ export const IMAGE_ALLOWED_RECOVERY_STATUSES = [
   'completed',
 ] as const;
 
+interface RecoveryRow {
+  id: string;
+  match_id: string;
+  status: string;
+  owner_user_id: string;
+  finder_user_id: string;
+  owner_confirmed_at: string | null;
+  finder_confirmed_at: string | null;
+  coordination_notes: string | null;
+}
+
+interface MatchPairRow {
+  id: string;
+  lost_item_id: string;
+  found_item_id: string;
+}
+
 export class RecoveryFlowError extends Error {
   status: number;
   code: 'NOT_FOUND' | 'FORBIDDEN' | 'CONFLICT' | 'VALIDATION_ERROR' | 'INTERNAL_ERROR';
@@ -94,6 +111,184 @@ export async function getAuthorizedCounterpart(
   };
 }
 
+async function scheduleRecoveryHandover(
+  supabaseAdmin: ReturnType<typeof createAdminClient>,
+  recovery: RecoveryRow,
+  counterpartId: string,
+  payload: Extract<RecoveryPatchInput, { action: 'schedule' }>,
+) {
+  if (!['initiated', 'handover_scheduled'].includes(recovery.status)) {
+    throw new RecoveryFlowError(
+      409,
+      'CONFLICT',
+      'Handover cannot be rescheduled after confirmation has begun.',
+    );
+  }
+
+  const { data: updated, error: updErr } = await supabaseAdmin
+    .from('recoveries')
+    .update({
+      handover_location: payload.handover_location,
+      handover_time: new Date(payload.handover_time).toISOString(),
+      coordination_notes: payload.coordination_notes ?? null,
+      status: 'handover_scheduled',
+    })
+    .eq('id', recovery.id)
+    .select('*')
+    .single();
+
+  if (updErr || !updated) {
+    throw new RecoveryFlowError(500, 'INTERNAL_ERROR', 'Failed to schedule handover.');
+  }
+
+  await supabaseAdmin.from('notifications').insert({
+    user_id: counterpartId,
+    type: 'recovery_updated',
+    title: 'Handover scheduled',
+    message: `Handover proposed at ${payload.handover_location}.`,
+    related_match_id: recovery.match_id,
+    related_recovery_id: recovery.id,
+  });
+
+  return updated;
+}
+
+async function confirmRecoveryHandover(
+  supabaseAdmin: ReturnType<typeof createAdminClient>,
+  recovery: RecoveryRow,
+  matchRow: MatchPairRow | null,
+  isOwner: boolean,
+  counterpartId: string,
+) {
+  if (
+    ![
+      'handover_scheduled',
+      'handover_confirmed_by_owner',
+      'handover_confirmed_by_finder',
+    ].includes(recovery.status)
+  ) {
+    throw new RecoveryFlowError(
+      409,
+      'CONFLICT',
+      'Schedule handover location and time before confirming handover.',
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const ownerConfirmedAt = isOwner ? recovery.owner_confirmed_at ?? nowIso : recovery.owner_confirmed_at;
+  const finderConfirmedAt = !isOwner
+    ? recovery.finder_confirmed_at ?? nowIso
+    : recovery.finder_confirmed_at;
+
+  const bothConfirmed = Boolean(ownerConfirmedAt && finderConfirmedAt);
+  const nextStatus = bothConfirmed
+    ? 'completed'
+    : isOwner
+      ? 'handover_confirmed_by_owner'
+      : 'handover_confirmed_by_finder';
+
+  const { data: updated, error: updErr } = await supabaseAdmin
+    .from('recoveries')
+    .update({
+      owner_confirmed_at: ownerConfirmedAt,
+      finder_confirmed_at: finderConfirmedAt,
+      completed_at: bothConfirmed ? nowIso : null,
+      status: nextStatus,
+    })
+    .eq('id', recovery.id)
+    .select('*')
+    .single();
+
+  if (updErr || !updated) {
+    throw new RecoveryFlowError(500, 'INTERNAL_ERROR', 'Failed to confirm handover.');
+  }
+
+  if (bothConfirmed) {
+    await Promise.all([
+      matchRow
+        ? supabaseAdmin
+            .from('items')
+            .update({ status: 'recovered' })
+            .in('id', [matchRow.lost_item_id, matchRow.found_item_id])
+        : Promise.resolve(),
+      supabaseAdmin.from('notifications').insert([
+        {
+          user_id: recovery.owner_user_id,
+          type: 'recovery_completed',
+          title: 'Item recovery completed',
+          message: 'Both parties confirmed handover. Your item is marked recovered!',
+          related_match_id: recovery.match_id,
+          related_recovery_id: recovery.id,
+        },
+        {
+          user_id: recovery.finder_user_id,
+          type: 'recovery_completed',
+          title: 'Item recovery completed',
+          message: 'Both parties confirmed handover. Thank you for returning the item!',
+          related_match_id: recovery.match_id,
+          related_recovery_id: recovery.id,
+        },
+      ]),
+    ]);
+  } else {
+    await supabaseAdmin.from('notifications').insert({
+      user_id: counterpartId,
+      type: 'recovery_updated',
+      title: 'Handover confirmed by counterpart',
+      message: 'Your counterpart confirmed the handover. Please confirm on your side to complete.',
+      related_match_id: recovery.match_id,
+      related_recovery_id: recovery.id,
+    });
+  }
+
+  return updated;
+}
+
+async function cancelRecoveryHandover(
+  supabaseAdmin: ReturnType<typeof createAdminClient>,
+  recovery: RecoveryRow,
+  matchRow: MatchPairRow | null,
+  counterpartId: string,
+  payload: Extract<RecoveryPatchInput, { action: 'cancel' }>,
+) {
+  const { data: cancelled, error: cancelErr } = await supabaseAdmin
+    .from('recoveries')
+    .update({
+      status: 'cancelled',
+      coordination_notes: payload.reason ?? recovery.coordination_notes,
+    })
+    .eq('id', recovery.id)
+    .select('*')
+    .single();
+
+  if (cancelErr || !cancelled) {
+    throw new RecoveryFlowError(500, 'INTERNAL_ERROR', 'Failed to cancel recovery.');
+  }
+
+  await Promise.all([
+    matchRow
+      ? supabaseAdmin
+          .from('items')
+          .update({ status: 'open' })
+          .in('id', [matchRow.lost_item_id, matchRow.found_item_id])
+      : Promise.resolve(),
+    matchRow
+      ? supabaseAdmin.from('matches').update({ status: 'dismissed' }).eq('id', matchRow.id)
+      : Promise.resolve(),
+    supabaseAdmin.from('notifications').insert({
+      user_id: counterpartId,
+      type: 'recovery_updated',
+      title: 'Recovery cancelled',
+      message:
+        'The recovery was cancelled. Contact details and found-item image access have been revoked.',
+      related_match_id: recovery.match_id,
+      related_recovery_id: recovery.id,
+    }),
+  ]);
+
+  return cancelled;
+}
+
 export async function updateRecoveryState(
   recoveryId: string,
   actorUserId: string,
@@ -101,12 +296,13 @@ export async function updateRecoveryState(
 ) {
   const supabaseAdmin = createAdminClient();
 
-  const { data: recovery, error: fetchErr } = await supabaseAdmin
+  const { data: recoveryData, error: fetchErr } = await supabaseAdmin
     .from('recoveries')
     .select('*')
     .eq('id', recoveryId)
     .maybeSingle();
 
+  const recovery = recoveryData as RecoveryRow | null;
   if (fetchErr || !recovery) {
     throw new RecoveryFlowError(404, 'NOT_FOUND', 'Recovery record not found.');
   }
@@ -127,171 +323,18 @@ export async function updateRecoveryState(
 
   const counterpartId = isOwner ? recovery.finder_user_id : recovery.owner_user_id;
 
-  const { data: matchRow } = await supabaseAdmin
+  const { data: matchData } = await supabaseAdmin
     .from('matches')
     .select('id, lost_item_id, found_item_id')
     .eq('id', recovery.match_id)
     .maybeSingle();
+  const matchRow = (matchData as MatchPairRow | null) ?? null;
 
   if (payload.action === 'schedule') {
-    if (!['initiated', 'handover_scheduled'].includes(recovery.status)) {
-      throw new RecoveryFlowError(
-        409,
-        'CONFLICT',
-        'Handover cannot be rescheduled after confirmation has begun.',
-      );
-    }
-
-    const { data: updated, error: updErr } = await supabaseAdmin
-      .from('recoveries')
-      .update({
-        handover_location: payload.handover_location,
-        handover_time: new Date(payload.handover_time).toISOString(),
-        coordination_notes: payload.coordination_notes ?? null,
-        status: 'handover_scheduled',
-      })
-      .eq('id', recovery.id)
-      .select('*')
-      .single();
-
-    if (updErr || !updated) {
-      throw new RecoveryFlowError(500, 'INTERNAL_ERROR', 'Failed to schedule handover.');
-    }
-
-    await supabaseAdmin.from('notifications').insert({
-      user_id: counterpartId,
-      type: 'recovery_updated',
-      title: 'Handover scheduled',
-      message: `Handover proposed at ${payload.handover_location}.`,
-      related_match_id: recovery.match_id,
-      related_recovery_id: recovery.id,
-    });
-
-    return updated;
+    return scheduleRecoveryHandover(supabaseAdmin, recovery, counterpartId, payload);
   }
-
   if (payload.action === 'confirm_handover') {
-    if (
-      ![
-        'handover_scheduled',
-        'handover_confirmed_by_owner',
-        'handover_confirmed_by_finder',
-      ].includes(recovery.status)
-    ) {
-      throw new RecoveryFlowError(
-        409,
-        'CONFLICT',
-        'Schedule handover location and time before confirming handover.',
-      );
-    }
-
-    const nowIso = new Date().toISOString();
-    const ownerConfirmedAt = isOwner
-      ? recovery.owner_confirmed_at ?? nowIso
-      : recovery.owner_confirmed_at;
-    const finderConfirmedAt = isFinder
-      ? recovery.finder_confirmed_at ?? nowIso
-      : recovery.finder_confirmed_at;
-
-    const bothConfirmed = Boolean(ownerConfirmedAt && finderConfirmedAt);
-    const nextStatus = bothConfirmed
-      ? 'completed'
-      : isOwner
-        ? 'handover_confirmed_by_owner'
-        : 'handover_confirmed_by_finder';
-
-    const { data: updated, error: updErr } = await supabaseAdmin
-      .from('recoveries')
-      .update({
-        owner_confirmed_at: ownerConfirmedAt,
-        finder_confirmed_at: finderConfirmedAt,
-        completed_at: bothConfirmed ? nowIso : null,
-        status: nextStatus,
-      })
-      .eq('id', recovery.id)
-      .select('*')
-      .single();
-
-    if (updErr || !updated) {
-      throw new RecoveryFlowError(500, 'INTERNAL_ERROR', 'Failed to confirm handover.');
-    }
-
-    if (bothConfirmed) {
-      if (matchRow) {
-        await supabaseAdmin
-          .from('items')
-          .update({ status: 'recovered' })
-          .in('id', [matchRow.lost_item_id, matchRow.found_item_id]);
-      }
-
-      await supabaseAdmin.from('notifications').insert([
-        {
-          user_id: recovery.owner_user_id,
-          type: 'recovery_completed',
-          title: 'Item recovery completed',
-          message: 'Both parties confirmed handover. Your item is marked recovered!',
-          related_match_id: recovery.match_id,
-          related_recovery_id: recovery.id,
-        },
-        {
-          user_id: recovery.finder_user_id,
-          type: 'recovery_completed',
-          title: 'Item recovery completed',
-          message: 'Both parties confirmed handover. Thank you for returning the item!',
-          related_match_id: recovery.match_id,
-          related_recovery_id: recovery.id,
-        },
-      ]);
-    } else {
-      await supabaseAdmin.from('notifications').insert({
-        user_id: counterpartId,
-        type: 'recovery_updated',
-        title: 'Handover confirmed by counterpart',
-        message: 'Your counterpart confirmed the handover. Please confirm on your side to complete.',
-        related_match_id: recovery.match_id,
-        related_recovery_id: recovery.id,
-      });
-    }
-
-    return updated;
+    return confirmRecoveryHandover(supabaseAdmin, recovery, matchRow, isOwner, counterpartId);
   }
-
-  // Cancel recovery
-  const { data: cancelled, error: cancelErr } = await supabaseAdmin
-    .from('recoveries')
-    .update({
-      status: 'cancelled',
-      coordination_notes: payload.reason ?? recovery.coordination_notes,
-    })
-    .eq('id', recovery.id)
-    .select('*')
-    .single();
-
-  if (cancelErr || !cancelled) {
-    throw new RecoveryFlowError(500, 'INTERNAL_ERROR', 'Failed to cancel recovery.');
-  }
-
-  if (matchRow) {
-    await Promise.all([
-      supabaseAdmin
-        .from('items')
-        .update({ status: 'open' })
-        .in('id', [matchRow.lost_item_id, matchRow.found_item_id]),
-      supabaseAdmin
-        .from('matches')
-        .update({ status: 'dismissed' })
-        .eq('id', matchRow.id),
-    ]);
-  }
-
-  await supabaseAdmin.from('notifications').insert({
-    user_id: counterpartId,
-    type: 'recovery_updated',
-    title: 'Recovery cancelled',
-    message: 'The recovery was cancelled. Contact details and found-item image access have been revoked.',
-    related_match_id: recovery.match_id,
-    related_recovery_id: recovery.id,
-  });
-
-  return cancelled;
+  return cancelRecoveryHandover(supabaseAdmin, recovery, matchRow, counterpartId, payload);
 }

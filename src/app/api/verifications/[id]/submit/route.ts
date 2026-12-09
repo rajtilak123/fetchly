@@ -5,8 +5,8 @@ import {
   submitVerificationAnswers,
   VerificationFlowError,
 } from '@/lib/agents/verification';
+import { parseJsonBody, validateUuidParam } from '@/lib/http/request';
 import { checkRateLimit } from '@/lib/rate-limit';
-import { UuidSchema } from '@/lib/validators/items';
 import { SubmitVerificationSchema } from '@/lib/validators/verification';
 
 export const runtime = 'nodejs';
@@ -33,26 +33,18 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  if (!UuidSchema.safeParse(id).success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid verification session ID.');
-  }
+  const uuidError = validateUuidParam(id, 'verification session');
+  if (uuidError) return uuidError;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid JSON request body.');
-  }
-
-  const parsed = SubmitVerificationSchema.safeParse(body);
-  if (!parsed.success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid verification answer payload.', {
-      fieldErrors: parsed.error.flatten().fieldErrors,
-    });
-  }
+  const { data: payload, errorResponse: bodyError } = await parseJsonBody(
+    request,
+    SubmitVerificationSchema,
+    'Invalid verification answer payload.',
+  );
+  if (bodyError) return bodyError;
 
   try {
-    const result = await submitVerificationAnswers(id, user.id, parsed.data);
+    const result = await submitVerificationAnswers(id, user.id, payload);
     return NextResponse.json(result, { status: 200 });
   } catch (err) {
     if (err instanceof VerificationFlowError) {

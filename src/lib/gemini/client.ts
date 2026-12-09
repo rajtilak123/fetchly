@@ -50,6 +50,17 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let cachedClientKey: string | null = null;
+let cachedClient: GoogleGenAI | null = null;
+
+function getGeminiClient(apiKey: string): GoogleGenAI {
+  if (!cachedClient || cachedClientKey !== apiKey) {
+    cachedClient = new GoogleGenAI({ apiKey });
+    cachedClientKey = apiKey;
+  }
+  return cachedClient;
+}
+
 /**
  * Server-side Gemini wrapper enforcing AbortSignal timeouts, bounded retries,
  * JSON mime output, and strict Zod validation.
@@ -66,7 +77,7 @@ export async function generateStructuredJson<T>(
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxRetries = options.maxRetries ?? 1;
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = getGeminiClient(apiKey);
 
   const parts: Array<string | { inlineData: { data: string; mimeType: string } }> = [
     options.userPrompt,

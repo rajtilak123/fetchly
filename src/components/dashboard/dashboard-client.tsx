@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowRight,
@@ -157,6 +157,31 @@ export function DashboardClient() {
     }
   }
 
+  const stats = useMemo(
+    () =>
+      me
+        ? [
+            { label: 'Open Lost', value: me.counts.open_lost },
+            { label: 'Open Found', value: me.counts.open_found },
+            { label: 'Pending Matches', value: me.counts.pending_matches },
+            { label: 'Active Recoveries', value: me.counts.active_recoveries },
+            { label: 'Unread Alerts', value: me.counts.unread_notifications },
+          ]
+        : [],
+    [me],
+  );
+
+  const tabs = useMemo<Array<{ key: TabKey; label: string }>>(
+    () => [
+      { key: 'overview', label: 'Overview' },
+      { key: 'reports', label: `My Reports (${items.length})` },
+      { key: 'matches', label: `Potential Matches (${matches.length})` },
+      { key: 'recoveries', label: `Active Recoveries (${recoveries.length})` },
+      { key: 'notifications', label: `Notifications (${notifications.length})` },
+    ],
+    [items.length, matches.length, recoveries.length, notifications.length],
+  );
+
   if (loading) {
     return (
       <div className="space-y-4">
@@ -173,22 +198,6 @@ export function DashboardClient() {
       </Notice>
     );
   }
-
-  const stats = [
-    { label: 'Open Lost', value: me.counts.open_lost },
-    { label: 'Open Found', value: me.counts.open_found },
-    { label: 'Pending Matches', value: me.counts.pending_matches },
-    { label: 'Active Recoveries', value: me.counts.active_recoveries },
-    { label: 'Unread Alerts', value: me.counts.unread_notifications },
-  ];
-
-  const tabs: Array<{ key: TabKey; label: string }> = [
-    { key: 'overview', label: 'Overview' },
-    { key: 'reports', label: `My Reports (${items.length})` },
-    { key: 'matches', label: `Potential Matches (${matches.length})` },
-    { key: 'recoveries', label: `Active Recoveries (${recoveries.length})` },
-    { key: 'notifications', label: `Notifications (${notifications.length})` },
-  ];
 
   return (
     <div className="space-y-6">

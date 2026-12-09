@@ -39,6 +39,23 @@ export interface DeterministicMatchResult {
   explanation: string;
 }
 
+export interface PreparedItemProfile {
+  item: MatchableItem;
+  category: string;
+  primaryColor: string;
+  secondaryColor: string;
+  brand: string;
+  rawModel: string;
+  modelTokens: Set<string>;
+  featureTokens: Set<string>;
+  locationTokens: Set<string>;
+  eventDateMs: number;
+}
+
+const NON_ALNUM_REGEX = /[^a-z0-9\s]/g;
+const WHITESPACE_REGEX = /\s+/;
+const DAY_MS = 1000 * 60 * 60 * 24;
+
 const STOP_WORDS = new Set([
   'the',
   'a',
@@ -62,15 +79,21 @@ const STOP_WORDS = new Set([
   'large',
 ]);
 
+function addTokensInto(text: string | null | undefined, target: Set<string>): void {
+  if (!text) return;
+  const parts = text.toLowerCase().replace(NON_ALNUM_REGEX, ' ').split(WHITESPACE_REGEX);
+  for (let i = 0; i < parts.length; i += 1) {
+    const token = parts[i];
+    if (token.length >= 2 && !STOP_WORDS.has(token)) {
+      target.add(token);
+    }
+  }
+}
+
 export function tokenizeText(text: string | null | undefined): Set<string> {
-  if (!text) return new Set();
-  const tokens = text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
-  return new Set(tokens);
+  const result = new Set<string>();
+  addTokensInto(text, result);
+  return result;
 }
 
 function normalizeStr(val: string | null | undefined): string {
@@ -80,8 +103,9 @@ function normalizeStr(val: string | null | undefined): string {
 function jaccardOverlap(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   let intersection = 0;
-  for (const token of a) {
-    if (b.has(token)) intersection += 1;
+  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+  for (const token of smaller) {
+    if (larger.has(token)) intersection += 1;
   }
   const union = a.size + b.size - intersection;
   return union === 0 ? 0 : intersection / union;
@@ -95,105 +119,91 @@ function getEffectiveField(
 }
 
 /**
- * Authoritative deterministic match scoring engine (0-100 points).
- * AI confidence is never included in deterministic_score.
+ * Precomputes normalized attributes and token sets once per item
+ * so batch matching avoids O(N) redundant tokenization of the source item.
  */
-export function computeDeterministicMatch(
-  source: MatchableItem,
-  candidate: MatchableItem,
+export function prepareMatchItem(item: MatchableItem): PreparedItemProfile {
+  const featureTokens = new Set<string>();
+  addTokensInto(item.title, featureTokens);
+  addTokensInto(item.description, featureTokens);
+  addTokensInto(item.ai_attributes?.material, featureTokens);
+  addTokensInto(item.ai_attributes?.visible_text, featureTokens);
+
+  for (const feat of item.distinguishing_features) {
+    addTokensInto(feat, featureTokens);
+  }
+  if (item.ai_attributes?.distinguishing_features) {
+    for (const feat of item.ai_attributes.distinguishing_features) {
+      addTokensInto(feat, featureTokens);
+    }
+  }
+
+  const modelTokens = new Set<string>();
+  addTokensInto(item.ai_attributes?.model, modelTokens);
+  addTokensInto(item.title, modelTokens);
+  addTokensInto(item.description, modelTokens);
+
+  return {
+    item,
+    category: normalizeStr(item.category),
+    primaryColor: getEffectiveField(item.primary_color, item.ai_attributes?.primary_color),
+    secondaryColor: getEffectiveField(item.secondary_color, item.ai_attributes?.secondary_color),
+    brand: getEffectiveField(item.brand, item.ai_attributes?.brand),
+    rawModel: normalizeStr(item.ai_attributes?.model),
+    modelTokens,
+    featureTokens,
+    locationTokens: tokenizeText(item.location_text),
+    eventDateMs: Date.parse(`${item.event_date}T00:00:00Z`),
+  };
+}
+
+/**
+ * Scores a candidate against an already-prepared source profile.
+ */
+export function scorePreparedMatch(
+  src: PreparedItemProfile,
+  cand: PreparedItemProfile,
 ): DeterministicMatchResult {
   // 1. Category (25 pts)
-  const category =
-    normalizeStr(source.category) === normalizeStr(candidate.category) ? 25 : 0;
+  const category = src.category === cand.category ? 25 : 0;
 
   // 2. Color (20 pts: primary = 15, secondary/cross = 5)
-  const srcPrimary = getEffectiveField(source.primary_color, source.ai_attributes?.primary_color);
-  const candPrimary = getEffectiveField(
-    candidate.primary_color,
-    candidate.ai_attributes?.primary_color,
-  );
-  const srcSecondary = getEffectiveField(
-    source.secondary_color,
-    source.ai_attributes?.secondary_color,
-  );
-  const candSecondary = getEffectiveField(
-    candidate.secondary_color,
-    candidate.ai_attributes?.secondary_color,
-  );
-
   let color = 0;
-  if (srcPrimary && candPrimary && srcPrimary === candPrimary) {
+  if (src.primaryColor && cand.primaryColor && src.primaryColor === cand.primaryColor) {
     color += 15;
   }
   if (
-    (srcSecondary && candSecondary && srcSecondary === candSecondary) ||
-    (srcPrimary && candSecondary && srcPrimary === candSecondary) ||
-    (srcSecondary && candPrimary && srcSecondary === candPrimary)
+    (src.secondaryColor && cand.secondaryColor && src.secondaryColor === cand.secondaryColor) ||
+    (src.primaryColor && cand.secondaryColor && src.primaryColor === cand.secondaryColor) ||
+    (src.secondaryColor && cand.primaryColor && src.secondaryColor === cand.primaryColor)
   ) {
     color += 5;
   }
 
   // 3. Brand / Model (20 pts: brand = 15, model overlap = 5)
-  const srcBrand = getEffectiveField(source.brand, source.ai_attributes?.brand);
-  const candBrand = getEffectiveField(candidate.brand, candidate.ai_attributes?.brand);
   let brand = 0;
-  if (srcBrand && candBrand && srcBrand === candBrand) {
+  const sameBrand = Boolean(src.brand && cand.brand && src.brand === cand.brand);
+  if (sameBrand) {
     brand += 15;
   }
-  const srcModelTokens = tokenizeText(source.ai_attributes?.model ?? source.title);
-  const candModelTokens = tokenizeText(candidate.ai_attributes?.model ?? candidate.title);
-  if (
-    srcBrand &&
-    candBrand &&
-    srcBrand === candBrand &&
-    jaccardOverlap(srcModelTokens, candModelTokens) > 0
-  ) {
+  if (sameBrand && jaccardOverlap(src.modelTokens, cand.modelTokens) > 0) {
     brand += 5;
-  } else if (
-    source.ai_attributes?.model &&
-    candidate.ai_attributes?.model &&
-    normalizeStr(source.ai_attributes.model) === normalizeStr(candidate.ai_attributes.model)
-  ) {
+  } else if (src.rawModel && cand.rawModel && src.rawModel === cand.rawModel) {
     brand += 5;
   }
 
   // 4. Distinguishing features & keyword overlap (20 pts)
-  const srcFeatureTokens = new Set<string>([
-    ...tokenizeText(source.title),
-    ...tokenizeText(source.description),
-    ...tokenizeText(source.ai_attributes?.material),
-    ...tokenizeText(source.ai_attributes?.visible_text),
-    ...source.distinguishing_features.flatMap((f) => Array.from(tokenizeText(f))),
-    ...(source.ai_attributes?.distinguishing_features ?? []).flatMap((f) =>
-      Array.from(tokenizeText(f)),
-    ),
-  ]);
-  const candFeatureTokens = new Set<string>([
-    ...tokenizeText(candidate.title),
-    ...tokenizeText(candidate.description),
-    ...tokenizeText(candidate.ai_attributes?.material),
-    ...tokenizeText(candidate.ai_attributes?.visible_text),
-    ...candidate.distinguishing_features.flatMap((f) => Array.from(tokenizeText(f))),
-    ...(candidate.ai_attributes?.distinguishing_features ?? []).flatMap((f) =>
-      Array.from(tokenizeText(f)),
-    ),
-  ]);
-
-  const featureJaccard = jaccardOverlap(srcFeatureTokens, candFeatureTokens);
+  const featureJaccard = jaccardOverlap(src.featureTokens, cand.featureTokens);
   const features = Math.min(20, Math.round(featureJaccard * 40));
 
   // 5. Location overlap (10 pts)
-  const srcLocTokens = tokenizeText(source.location_text);
-  const candLocTokens = tokenizeText(candidate.location_text);
-  const locJaccard = jaccardOverlap(srcLocTokens, candLocTokens);
+  const locJaccard = jaccardOverlap(src.locationTokens, cand.locationTokens);
   const location = Math.min(10, Math.round(locJaccard * 10));
 
   // 6. Event date proximity (5 pts)
-  const lostItem = source.type === 'lost' ? source : candidate;
-  const foundItem = source.type === 'found' ? source : candidate;
-  const lostMs = Date.parse(`${lostItem.event_date}T00:00:00Z`);
-  const foundMs = Date.parse(`${foundItem.event_date}T00:00:00Z`);
-  const dayDiff = Math.round((foundMs - lostMs) / (1000 * 60 * 60 * 24));
+  const lostMs = src.item.type === 'lost' ? src.eventDateMs : cand.eventDateMs;
+  const foundMs = src.item.type === 'found' ? src.eventDateMs : cand.eventDateMs;
+  const dayDiff = Math.round((foundMs - lostMs) / DAY_MS);
 
   let date = 0;
   if (!Number.isNaN(dayDiff) && dayDiff >= -2) {
@@ -208,9 +218,11 @@ export function computeDeterministicMatch(
   );
 
   const reasons: string[] = [];
-  if (category > 0) reasons.push(`same category (${source.category.replace('_', ' ')})`);
-  if (color >= 15) reasons.push(`matching ${srcPrimary} color`);
-  if (brand >= 15) reasons.push(`matching brand (${source.brand || source.ai_attributes?.brand})`);
+  if (category > 0) reasons.push(`same category (${src.item.category.replace('_', ' ')})`);
+  if (color >= 15) reasons.push(`matching ${src.primaryColor} color`);
+  if (brand >= 15) {
+    reasons.push(`matching brand (${src.item.brand || src.item.ai_attributes?.brand})`);
+  }
   if (features >= 8) reasons.push('overlapping description/feature keywords');
   if (location >= 5) reasons.push('nearby location');
   if (date >= 3) reasons.push('close event dates');
@@ -225,4 +237,15 @@ export function computeDeterministicMatch(
     score_breakdown: { category, color, brand, features, location, date },
     explanation,
   };
+}
+
+/**
+ * Authoritative deterministic match scoring engine (0-100 points).
+ * AI confidence is never included in deterministic_score.
+ */
+export function computeDeterministicMatch(
+  source: MatchableItem,
+  candidate: MatchableItem,
+): DeterministicMatchResult {
+  return scorePreparedMatch(prepareMatchItem(source), prepareMatchItem(candidate));
 }

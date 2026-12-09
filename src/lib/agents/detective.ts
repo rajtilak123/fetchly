@@ -2,7 +2,8 @@ import 'server-only';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { generateStructuredJson } from '@/lib/gemini/client';
 import {
-  computeDeterministicMatch,
+  prepareMatchItem,
+  scorePreparedMatch,
   type MatchableItem,
 } from '@/lib/matching/scoring';
 import { AiAttributesSchema, type AiAttributes } from '@/lib/validators/items';
@@ -15,6 +16,23 @@ interface CandidateMatchOutput {
   explanation: string;
   isNewMatch: boolean;
 }
+
+export interface EnrichedItemSummary {
+  id: string;
+  type: string;
+  status: string;
+  ai_status: string;
+  ai_attributes: Record<string, unknown>;
+  brand: string | null;
+  primary_color: string | null;
+  secondary_color: string | null;
+  distinguishing_features: string[];
+}
+
+const MATCHABLE_ITEM_COLUMNS =
+  'id, user_id, type, status, title, description, category, brand, primary_color, secondary_color, distinguishing_features, ai_attributes, location_text, event_date';
+
+const ENRICHMENT_ITEM_COLUMNS = `${MATCHABLE_ITEM_COLUMNS}, image_path, ai_status`;
 
 function inferImageMimeType(imagePath: string): string {
   const lower = imagePath.toLowerCase();
@@ -31,27 +49,31 @@ function shiftDateDays(isoDate: string, deltaDays: number): string {
 
 /**
  * Independent deterministic matching (zero Gemini calls).
- * Runs synchronously inside POST /api/items and after AI enrichment.
+ * Accepts either an item ID or an already-loaded MatchableItem to skip redundant queries.
+ * Batches new match upserts and parallelizes updates to eliminate N+1 DB roundtrips.
  */
-export async function runDeterministicMatching(itemId: string): Promise<{
+export async function runDeterministicMatching(itemOrId: string | MatchableItem): Promise<{
   matches_created: number;
   qualifying_matches: CandidateMatchOutput[];
 }> {
   const supabaseAdmin = createAdminClient();
 
-  const { data: source, error: sourceErr } = await supabaseAdmin
-    .from('items')
-    .select(
-      'id, user_id, type, status, title, description, category, brand, primary_color, secondary_color, distinguishing_features, ai_attributes, location_text, event_date',
-    )
-    .eq('id', itemId)
-    .single();
+  let sourceItem: MatchableItem;
+  if (typeof itemOrId === 'string') {
+    const { data: source, error: sourceErr } = await supabaseAdmin
+      .from('items')
+      .select(MATCHABLE_ITEM_COLUMNS)
+      .eq('id', itemOrId)
+      .single();
 
-  if (sourceErr || !source) {
-    throw new Error('Item not found for matching');
+    if (sourceErr || !source) {
+      throw new Error('Item not found for matching');
+    }
+    sourceItem = source as MatchableItem;
+  } else {
+    sourceItem = itemOrId;
   }
 
-  const sourceItem = source as MatchableItem;
   if (sourceItem.status !== 'open') {
     return { matches_created: 0, qualifying_matches: [] };
   }
@@ -59,9 +81,7 @@ export async function runDeterministicMatching(itemId: string): Promise<{
   const oppositeType = sourceItem.type === 'lost' ? 'found' : 'lost';
   let candidateQuery = supabaseAdmin
     .from('items')
-    .select(
-      'id, user_id, type, status, title, description, category, brand, primary_color, secondary_color, distinguishing_features, ai_attributes, location_text, event_date',
-    )
+    .select(MATCHABLE_ITEM_COLUMNS)
     .eq('type', oppositeType)
     .eq('status', 'open')
     .neq('user_id', sourceItem.user_id)
@@ -88,9 +108,11 @@ export async function runDeterministicMatching(itemId: string): Promise<{
     })
     .slice(0, 25);
 
+  // Precompute source tokens/fields once instead of O(N) redundant tokenization
+  const preparedSource = prepareMatchItem(sourceItem);
   const qualifying = sortedCandidates
     .map((candidate) => {
-      const scored = computeDeterministicMatch(sourceItem, candidate);
+      const scored = scorePreparedMatch(preparedSource, prepareMatchItem(candidate));
       return { candidate, ...scored };
     })
     .filter((entry) => entry.deterministic_score >= 45)
@@ -109,7 +131,6 @@ export async function runDeterministicMatching(itemId: string): Promise<{
     explanation: q.explanation,
   }));
 
-  // Fetch existing matches for these pairs so non-'suggested' states are preserved.
   const lostIds = Array.from(new Set(pairRows.map((p) => p.lost_item_id)));
   const foundIds = Array.from(new Set(pairRows.map((p) => p.found_item_id)));
 
@@ -127,8 +148,22 @@ export async function runDeterministicMatching(itemId: string): Promise<{
     });
   }
 
-  let matchesCreated = 0;
+  const pairsToUpdate: Array<{ id: string; pair: (typeof pairRows)[number] }> = [];
+  const pairsToInsert: Array<(typeof pairRows)[number]> = [];
+
+  for (const pair of pairRows) {
+    const existing = existingMap.get(`${pair.lost_item_id}:${pair.found_item_id}`);
+    if (existing) {
+      if (existing.status === 'suggested') {
+        pairsToUpdate.push({ id: existing.id, pair });
+      }
+    } else {
+      pairsToInsert.push(pair);
+    }
+  }
+
   const outputs: CandidateMatchOutput[] = [];
+  let matchesCreated = 0;
   const notificationsToInsert: Array<{
     user_id: string;
     type: 'match_found';
@@ -138,68 +173,75 @@ export async function runDeterministicMatching(itemId: string): Promise<{
     related_match_id: string;
   }> = [];
 
-  for (const pair of pairRows) {
-    const key = `${pair.lost_item_id}:${pair.found_item_id}`;
-    const existing = existingMap.get(key);
+  // Run existing suggested-match score updates and batch new upserts concurrently
+  const [updateResults, insertResult] = await Promise.all([
+    pairsToUpdate.length > 0
+      ? Promise.all(
+          pairsToUpdate.map(async ({ id, pair }) => {
+            const { data: updated } = await supabaseAdmin
+              .from('matches')
+              .update({
+                deterministic_score: pair.deterministic_score,
+                score_breakdown: pair.score_breakdown,
+                explanation: pair.explanation,
+              })
+              .eq('id', id)
+              .select('id')
+              .single();
+            return updated ? { id: updated.id as string, pair } : null;
+          }),
+        )
+      : Promise.resolve([]),
+    pairsToInsert.length > 0
+      ? supabaseAdmin
+          .from('matches')
+          .upsert(
+            pairsToInsert.map((pair) => ({
+              lost_item_id: pair.lost_item_id,
+              found_item_id: pair.found_item_id,
+              deterministic_score: pair.deterministic_score,
+              score_breakdown: pair.score_breakdown,
+              explanation: pair.explanation,
+              status: 'suggested',
+            })),
+            { onConflict: 'lost_item_id,found_item_id' },
+          )
+          .select('id, lost_item_id, found_item_id')
+      : Promise.resolve({ data: [], error: null }),
+  ]);
 
-    if (existing && existing.status !== 'suggested') {
-      continue;
+  for (const entry of updateResults) {
+    if (!entry) continue;
+    outputs.push({
+      matchId: entry.id,
+      candidate: entry.pair.candidate,
+      deterministic_score: entry.pair.deterministic_score,
+      explanation: entry.pair.explanation,
+      isNewMatch: false,
+    });
+  }
+
+  if (!insertResult.error && Array.isArray(insertResult.data)) {
+    const insertedMap = new Map<string, string>();
+    for (const row of insertResult.data) {
+      insertedMap.set(`${row.lost_item_id}:${row.found_item_id}`, row.id as string);
     }
 
-    if (existing) {
-      const { data: updated } = await supabaseAdmin
-        .from('matches')
-        .update({
-          deterministic_score: pair.deterministic_score,
-          score_breakdown: pair.score_breakdown,
-          explanation: pair.explanation,
-        })
-        .eq('id', existing.id)
-        .select('id')
-        .single();
+    for (const pair of pairsToInsert) {
+      const insertedId = insertedMap.get(`${pair.lost_item_id}:${pair.found_item_id}`);
+      if (!insertedId) continue;
 
-      if (updated) {
-        outputs.push({
-          matchId: updated.id,
-          candidate: pair.candidate,
-          deterministic_score: pair.deterministic_score,
-          explanation: pair.explanation,
-          isNewMatch: false,
-        });
-      }
-      continue;
-    }
-
-    const { data: inserted, error: insertErr } = await supabaseAdmin
-      .from('matches')
-      .upsert(
-        {
-          lost_item_id: pair.lost_item_id,
-          found_item_id: pair.found_item_id,
-          deterministic_score: pair.deterministic_score,
-          score_breakdown: pair.score_breakdown,
-          explanation: pair.explanation,
-          status: 'suggested',
-        },
-        { onConflict: 'lost_item_id,found_item_id' },
-      )
-      .select('id')
-      .single();
-
-    if (!insertErr && inserted) {
       matchesCreated += 1;
       outputs.push({
-        matchId: inserted.id,
+        matchId: insertedId,
         candidate: pair.candidate,
         deterministic_score: pair.deterministic_score,
         explanation: pair.explanation,
         isNewMatch: true,
       });
 
-      const lostOwnerId =
-        sourceItem.type === 'lost' ? sourceItem.user_id : pair.candidate.user_id;
-      const foundOwnerId =
-        sourceItem.type === 'found' ? sourceItem.user_id : pair.candidate.user_id;
+      const lostOwnerId = sourceItem.type === 'lost' ? sourceItem.user_id : pair.candidate.user_id;
+      const foundOwnerId = sourceItem.type === 'found' ? sourceItem.user_id : pair.candidate.user_id;
 
       notificationsToInsert.push({
         user_id: lostOwnerId,
@@ -209,7 +251,7 @@ export async function runDeterministicMatching(itemId: string): Promise<{
           sourceItem.type === 'lost' ? sourceItem.title : pair.candidate.title
         }".`,
         related_item_id: pair.lost_item_id,
-        related_match_id: inserted.id,
+        related_match_id: insertedId,
       });
 
       if (pair.deterministic_score >= 65) {
@@ -219,7 +261,7 @@ export async function runDeterministicMatching(itemId: string): Promise<{
           title: 'High-similarity lost report',
           message: `A lost item report scored ${Math.round(pair.deterministic_score)}/100 against your found report.`,
           related_item_id: pair.found_item_id,
-          related_match_id: inserted.id,
+          related_match_id: insertedId,
         });
       }
     }
@@ -229,6 +271,7 @@ export async function runDeterministicMatching(itemId: string): Promise<{
     await supabaseAdmin.from('notifications').insert(notificationsToInsert);
   }
 
+  outputs.sort((a, b) => b.deterministic_score - a.deterministic_score);
   return { matches_created: matchesCreated, qualifying_matches: outputs };
 }
 
@@ -240,7 +283,7 @@ export async function runDetectiveEnrichment(
   itemId: string,
   ownerUserId: string,
 ): Promise<{
-  item: Record<string, unknown>;
+  item: EnrichedItemSummary;
   matches_created: number;
   ai_error: string | null;
 }> {
@@ -249,7 +292,7 @@ export async function runDetectiveEnrichment(
 
   const { data: item, error: fetchErr } = await supabaseAdmin
     .from('items')
-    .select('*')
+    .select(ENRICHMENT_ITEM_COLUMNS)
     .eq('id', itemId)
     .single();
 
@@ -303,31 +346,53 @@ export async function runDetectiveEnrichment(
     console.warn('[DetectiveAgent] Stage 1 fallback to deterministic matching:', rawMsg);
   }
 
-  if (extracted) {
-    const mergedFeatures =
-      Array.isArray(item.distinguishing_features) && item.distinguishing_features.length > 0
-        ? item.distinguishing_features
-        : extracted.distinguishing_features;
+  const nextBrand = extracted ? item.brand || extracted.brand : item.brand;
+  const nextPrimaryColor = extracted
+    ? item.primary_color || extracted.primary_color?.toLowerCase() || null
+    : item.primary_color;
+  const nextSecondaryColor = extracted
+    ? item.secondary_color || extracted.secondary_color?.toLowerCase() || null
+    : item.secondary_color;
+  const nextFeatures =
+    extracted && (!Array.isArray(item.distinguishing_features) || item.distinguishing_features.length === 0)
+      ? extracted.distinguishing_features
+      : item.distinguishing_features;
+  const nextAiAttributes = (extracted ?? item.ai_attributes ?? {}) as Record<string, unknown>;
+  const nextAiStatus = extracted ? 'completed' : 'failed';
 
-    await supabaseAdmin
-      .from('items')
-      .update({
-        brand: item.brand || extracted.brand,
-        primary_color: item.primary_color || extracted.primary_color?.toLowerCase() || null,
-        secondary_color: item.secondary_color || extracted.secondary_color?.toLowerCase() || null,
-        distinguishing_features: mergedFeatures,
-        ai_attributes: extracted,
-        ai_status: 'completed',
-      })
-      .eq('id', item.id);
-  } else {
-    await supabaseAdmin
-      .from('items')
-      .update({ ai_status: 'failed' })
-      .eq('id', item.id);
-  }
+  await supabaseAdmin
+    .from('items')
+    .update(
+      extracted
+        ? {
+            brand: nextBrand,
+            primary_color: nextPrimaryColor,
+            secondary_color: nextSecondaryColor,
+            distinguishing_features: nextFeatures,
+            ai_attributes: nextAiAttributes,
+            ai_status: 'completed',
+          }
+        : { ai_status: 'failed' },
+    )
+    .eq('id', item.id);
 
-  const matchOutcome = await runDeterministicMatching(item.id);
+  // Pass updated MatchableItem directly to avoid a redundant items SELECT roundtrip
+  const matchOutcome = await runDeterministicMatching({
+    id: item.id,
+    user_id: item.user_id,
+    type: item.type,
+    status: item.status,
+    title: item.title,
+    description: item.description,
+    category: item.category,
+    brand: nextBrand,
+    primary_color: nextPrimaryColor,
+    secondary_color: nextSecondaryColor,
+    distinguishing_features: Array.isArray(nextFeatures) ? nextFeatures : [],
+    ai_attributes: nextAiAttributes as MatchableItem['ai_attributes'],
+    location_text: item.location_text,
+    event_date: item.event_date,
+  });
 
   // Stage 2: Budget-guarded advisory semantic explanation (0 retries, skipped if >= 30s elapsed)
   const elapsedMs = Date.now() - startedAt;
@@ -370,17 +435,22 @@ export async function runDetectiveEnrichment(
         maxRetries: 0,
       });
 
-      for (const evaluation of semantic.evaluations) {
-        const target = topCandidates.find((c) => c.matchId === evaluation.candidate_id);
-        if (!target) continue;
-        await supabaseAdmin
-          .from('matches')
-          .update({
-            ai_semantic_rating: evaluation.ai_semantic_rating,
-            explanation: evaluation.explanation,
-          })
-          .eq('id', evaluation.candidate_id)
-          .eq('status', 'suggested');
+      const candidateIdSet = new Set(topCandidates.map((c) => c.matchId));
+      const validEvaluations = semantic.evaluations.filter((e) => candidateIdSet.has(e.candidate_id));
+
+      if (validEvaluations.length > 0) {
+        await Promise.all(
+          validEvaluations.map((evaluation) =>
+            supabaseAdmin
+              .from('matches')
+              .update({
+                ai_semantic_rating: evaluation.ai_semantic_rating,
+                explanation: evaluation.explanation,
+              })
+              .eq('id', evaluation.candidate_id)
+              .eq('status', 'suggested'),
+          ),
+        );
       }
     } catch (err) {
       console.warn(
@@ -390,14 +460,18 @@ export async function runDetectiveEnrichment(
     }
   }
 
-  const { data: refreshedItem } = await supabaseAdmin
-    .from('items')
-    .select('id, type, status, ai_status, ai_attributes, brand, primary_color, secondary_color, distinguishing_features')
-    .eq('id', item.id)
-    .single();
-
   return {
-    item: refreshedItem ?? { id: item.id, ai_status: extracted ? 'completed' : 'failed' },
+    item: {
+      id: item.id,
+      type: item.type,
+      status: item.status,
+      ai_status: nextAiStatus,
+      ai_attributes: nextAiAttributes,
+      brand: nextBrand ?? null,
+      primary_color: nextPrimaryColor ?? null,
+      secondary_color: nextSecondaryColor ?? null,
+      distinguishing_features: Array.isArray(nextFeatures) ? nextFeatures : [],
+    },
     matches_created: matchOutcome.matches_created,
     ai_error: aiError,
   };

@@ -3,6 +3,8 @@ import { apiError } from '@/lib/api-error';
 import { requireApiAuth } from '@/lib/auth/session';
 import { encryptPrivateNotes } from '@/lib/crypto/encryption';
 import { runDeterministicMatching } from '@/lib/agents/detective';
+import { parseJsonBody } from '@/lib/http/request';
+import { type MatchableItem } from '@/lib/matching/scoring';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { CreateItemSchema, ListItemsQuerySchema } from '@/lib/validators/items';
@@ -97,21 +99,13 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid JSON request body.');
-  }
+  const { data: input, errorResponse: bodyError } = await parseJsonBody(
+    request,
+    CreateItemSchema,
+    'Invalid item report payload.',
+  );
+  if (bodyError) return bodyError;
 
-  const parsed = CreateItemSchema.safeParse(body);
-  if (!parsed.success) {
-    return apiError(400, 'VALIDATION_ERROR', 'Invalid item report payload.', {
-      fieldErrors: parsed.error.flatten().fieldErrors,
-    });
-  }
-
-  const input = parsed.data;
   const imagePath = input.image_path?.trim() || null;
 
   if (imagePath && !imagePath.startsWith(`${user.id}/`)) {
@@ -163,7 +157,7 @@ export async function POST(request: NextRequest) {
 
   let matchesCreated = 0;
   try {
-    const matchRes = await runDeterministicMatching(created.id);
+    const matchRes = await runDeterministicMatching(created as MatchableItem);
     matchesCreated = matchRes.matches_created;
   } catch (err) {
     console.warn(

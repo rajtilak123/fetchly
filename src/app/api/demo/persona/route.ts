@@ -85,10 +85,26 @@ export async function POST(request: Request) {
   response.cookies.set(DEMO_PERSONA_COOKIE, nextPersona.key, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: isHttpsRequest(request),
     path: '/',
     maxAge: 60 * 60 * 24 * 7,
   });
 
   return response;
+}
+
+function isHttpsRequest(request: Request): boolean {
+  const forwardedProto = request.headers
+    .get('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwardedProto) {
+    return forwardedProto === 'https';
+  }
+  try {
+    return new URL(request.url).protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
